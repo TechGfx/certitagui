@@ -23,10 +23,11 @@ from PIL import Image
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import NameObject, NumberObject
 from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen import canvas
 
 from auth import auth
-from models import GenerationAudit, Party, User, VehicleProfile, db
+from models import CertificateRecord, GenerationAudit, Party, User, VehicleProfile, db
 
 load_dotenv()
 print("DATABASE_URL =", os.getenv("DATABASE_URL"))
@@ -78,9 +79,59 @@ os.makedirs("instance", exist_ok=True)
 
 CERTIFICATE_SUFFIXES = ["remo5", "remo4", "remo3", "remo2", "remo", ""]
 
+# Orden de los tipos de certificado: nuevo -> remo -> remo2 ... -> remo5
+ORDEN_CERTIFICADOS = ["nuevo", "remo", "remo2", "remo3", "remo4", "remo5"]
+
+
+def siguiente_tipo_certificado(actual):
+    """Devuelve el siguiente tipo de renovación (nuevo→remo→remo2…remo5)."""
+    actual = (actual or "").strip() or "nuevo"
+    if actual not in ORDEN_CERTIFICADOS:
+        return "nuevo"
+    idx = ORDEN_CERTIFICADOS.index(actual)
+    return ORDEN_CERTIFICADOS[min(idx + 1, len(ORDEN_CERTIFICADOS) - 1)]
+
 
 def normalizar_placa(placa):
-    return (placa or "").strip().upper().replace(" ", "")
+    """Mayúsculas y solo letras/números (quita espacios, guiones, etc.)."""
+    return re.sub(r"[^A-Z0-9]", "", (placa or "").upper())
+
+
+# Valores de la plantilla de muestra (placa PNY576): si aparecen en un PDF leído
+# del FTP, el PDF es una plantilla sin rellenar y sus datos no sirven.
+MARCADORES_PLANTILLA_MUESTRA = ("312422205", "PNY576")
+
+
+def _fecha_a_iso(valor):
+    """Convierte 'AAAA-MM-DD' o 'DD/MM/AAAA' a 'AAAA-MM-DD'. None si no se puede."""
+    valor = (valor or "").strip()
+    for formato in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(valor, formato).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def _motivo_pdf_no_confiable(parsed, placa_norm):
+    """
+    Devuelve un texto con el motivo si los datos leídos del PDF del FTP no son
+    confiables para esta placa; None si se pueden usar.
+    """
+    placa_pdf = normalizar_placa(parsed.get("placa", ""))
+    if placa_pdf and placa_pdf != placa_norm:
+        return f"el PDF es de la placa {placa_pdf}, no de {placa_norm}"
+
+    if placa_norm not in MARCADORES_PLANTILLA_MUESTRA:
+        valores = " ".join(str(v) for v in parsed.values() if v)
+        for marcador in MARCADORES_PLANTILLA_MUESTRA:
+            if marcador in valores.upper():
+                return f"el PDF trae datos de la plantilla de muestra ({marcador})"
+
+    if not (parsed.get("persona") or parsed.get("marca")):
+        return "el PDF no tiene propietario ni marca legibles"
+
+    return None
 
 
 def guardar_perfil_autocompletado(datos):
@@ -132,6 +183,75 @@ def guardar_perfil_autocompletado(datos):
     vehicle.tipo_transporte = (
         (datos.get("tipo_transporte", "") or "").strip() or vehicle.tipo_transporte
     )
+    vehicle.clase_vehiculo = (
+        (datos.get("clase_vehiculo", "") or "").strip() or vehicle.clase_vehiculo
+    )
+    vehicle.sistema_refrigeracion = (
+        (datos.get("sistema_refrigeracion", "") or "").strip()
+        or vehicle.sistema_refrigeracion
+    )
+    vehicle.codigo_verificacion = (
+        (datos.get("codigo_verificacion", "") or "").strip()
+        or vehicle.codigo_verificacion
+    )
+    vehicle.last_certificate_type = (
+        (datos.get("tipo_certificado", "") or "").strip() or vehicle.last_certificate_type
+    )
+    if datos.get("es_trailer"):
+        vehicle.trailer_plate = (
+            (datos.get("placa_archivos", "") or "").strip() or vehicle.trailer_plate
+        )
+    else:
+        vehicle.trailer_plate = None
+
+    # Registrar esta inspección: así la próxima renovación puede autorrellenar
+    # "fecha de la última inspección" con la fecha real de esta.
+    db.session.flush()
+    tipo = (datos.get("tipo_certificado", "") or "").strip() or "nuevo"
+    clave = f"{placa}{'' if tipo == 'nuevo' else tipo}"
+    registro = CertificateRecord.query.filter_by(certificate_key=clave).first()
+    if registro is None:
+        registro = CertificateRecord(
+            certificate_key=clave, plate=placa, certificate_type=tipo
+        )
+        db.session.add(registro)
+    registro.vehicle_id = vehicle.id
+    registro.party_id = owner.id if owner is not None else None
+    registro.inspection_date = (datos.get("fecha_inspeccion", "") or "").strip() or None
+    registro.expiration_date = (datos.get("fecha_vencimiento", "") or "").strip() or None
+    registro.source_status = "generated"
+
+
+def ultimo_tipo_certificado_de(vehicle):
+    """
+    Último tipo de certificado generado para el vehículo. Usa el dato guardado en
+    el perfil; si no existe (perfiles creados antes de corregir el guardado), lo
+    deduce del historial de generaciones exitosas.
+    """
+    if vehicle.last_certificate_type:
+        return vehicle.last_certificate_type
+
+    placas = [vehicle.plate]
+    if vehicle.trailer_plate:
+        placas.append(vehicle.trailer_plate)
+    auditoria = (
+        GenerationAudit.query.filter(
+            GenerationAudit.plate.in_(placas), GenerationAudit.status == "success"
+        )
+        .order_by(GenerationAudit.created_at.desc())
+        .first()
+    )
+    return auditoria.certificate_type if auditoria else ""
+
+
+def fecha_ultima_inspeccion_de(vehicle):
+    """Fecha (AAAA-MM-DD) de la inspección más reciente registrada del vehículo."""
+    fechas = [
+        iso
+        for iso in (_fecha_a_iso(c.inspection_date) for c in vehicle.certificates)
+        if iso
+    ]
+    return max(fechas) if fechas else ""
 
 
 @app.route("/_debug/autocompletar/placa/<placa>", methods=["GET"])
@@ -151,20 +271,6 @@ def debug_autocompletar_por_placa(placa):
         return jsonify({"ok": False, "message": f"No se encontró certificado remoto para la placa {placa_norm}."})
 
     return jsonify({"ok": True, "data": payload["data"], "index_url": payload.get("index_url"), "viewer_url": payload.get("viewer_url"), "remote_pdf_url": payload.get("remote_pdf_url"), "certificate_key": payload.get("certificate_key")})
-    vehicle.clase_vehiculo = (
-        (datos.get("clase_vehiculo", "") or "").strip() or vehicle.clase_vehiculo
-    )
-    vehicle.sistema_refrigeracion = (
-        (datos.get("sistema_refrigeracion", "") or "").strip()
-        or vehicle.sistema_refrigeracion
-    )
-    vehicle.codigo_verificacion = (
-        (datos.get("codigo_verificacion", "") or "").strip()
-        or vehicle.codigo_verificacion
-    )
-    vehicle.last_certificate_type = (
-        (datos.get("tipo_certificado", "") or "").strip() or vehicle.last_certificate_type
-    )
 
 
 def serializar_autocompletado(vehicle):
@@ -179,7 +285,16 @@ def serializar_autocompletado(vehicle):
         "codigo_verificacion": vehicle.codigo_verificacion or "",
         "clase_vehiculo": vehicle.clase_vehiculo or "",
         "sistema_refrigeracion": vehicle.sistema_refrigeracion or "",
-        "tipo_certificado": vehicle.last_certificate_type or "nuevo",
+        # Tipo sugerido para el nuevo certificado (la siguiente renovación)
+        "tipo_certificado": siguiente_tipo_certificado(
+            ultimo_tipo_certificado_de(vehicle)
+        )
+        if ultimo_tipo_certificado_de(vehicle)
+        else "nuevo",
+        "ultimo_certificado": ultimo_tipo_certificado_de(vehicle),
+        "fecha_ultima_inspeccion": fecha_ultima_inspeccion_de(vehicle),
+        "es_trailer": bool(vehicle.trailer_plate),
+        "placa_trailer": vehicle.trailer_plate or "",
         "persona": owner.name if owner else "",
         "nit": owner.document_number if owner else "",
         "telefono": owner.phone if owner else "",
@@ -645,6 +760,12 @@ def buscar_autocompletado_en_ftp(placa_norm):
                 ftp.retrbinary(f"RETR {remote_pdf_path}", temp_file.write)
 
             parsed = _parse_autocomplete_pdf(temp_path)
+
+            motivo = _motivo_pdf_no_confiable(parsed, placa_norm)
+            if motivo:
+                print(f"AUTOCOMPLETAR: se descarta {pdf_file}: {motivo}")
+                return None, None
+
             parsed["placa"] = parsed.get("placa") or placa_norm
             parsed["tipo_certificado"] = cert_type
 
@@ -744,12 +865,59 @@ def convertir_fecha_formato_firma(fecha_inspeccion):
         }
 
         return {
-            "dia": str(fecha_obj.day),
+            "dia": f"{fecha_obj.day:02d}",
             "mes": meses[fecha_obj.month],
             "anio": str(fecha_obj.year),
         }
     except:
         return {"dia": "", "mes": "", "anio": ""}
+
+
+def generar_overlay_fecha_firma(fecha_firma):
+    """
+    Dibuja la frase de la fecha de la página 4 ("en la visita, hoy DD mes MES
+    del año AAAA en la Ciudad de ITAGUI.") con día, mes y año en negrita y los
+    conectores en normal. Tapa la línea original (texto fijo + campos de ancho
+    fijo, que hacían que los meses largos se montaran y los cortos dejaran hueco)
+    y la reescribe con el espacio que ocupe cada mes.
+
+    Returns:
+        BytesIO con una página de 612x792 pt lista para hacer merge.
+    """
+    y = 293.07
+    size = 9.014
+    x_inicio = 54.59
+    # Línea original llega hasta ~335 pt; tapamos al menos hasta ahí
+    x_fin_tapado = 340
+
+    tramos = [
+        ("en la visita, hoy ", "Helvetica"),
+        (fecha_firma["dia"], "Helvetica-Bold"),
+        (" mes ", "Helvetica"),
+        (fecha_firma["mes"], "Helvetica-Bold"),
+        (" del año ", "Helvetica"),
+        (fecha_firma["anio"], "Helvetica-Bold"),
+        (" en la Ciudad de ITAGUI.", "Helvetica"),
+    ]
+
+    buffer = BytesIO()
+    c = canvas.Canvas(buffer, pagesize=(612, 792))
+
+    # Tapar la línea original
+    c.setFillColorRGB(1, 1, 1)
+    c.rect(x_inicio - 2, y - 2.5, x_fin_tapado - (x_inicio - 2), 9, stroke=0, fill=1)
+
+    # Escribir la frase completa con negrita donde corresponde
+    c.setFillColorRGB(0, 0, 0)
+    x = x_inicio
+    for texto, fuente in tramos:
+        c.setFont(fuente, size)
+        c.drawString(x, y, texto)
+        x += stringWidth(texto, fuente, size)
+
+    c.save()
+    buffer.seek(0)
+    return buffer
 
 
 def generar_link_certificado(placa, tipo_certificado):
@@ -917,13 +1085,6 @@ def generar_certificado(datos):
             "clase_otro_check": check_otro,
         }
 
-        # PÁGINA 4 - Fecha de firma
-        datos_pagina4 = {
-            "fecha_firma_dia": fecha_firma["dia"],
-            "fecha_firma_mes": fecha_firma["mes"],
-            "fecha_firma_anio": fecha_firma["anio"],
-        }
-
         # === GENERAR NOMBRE DE ARCHIVO CON PLACA DEL TRAILER ===
         placa_limpia = placa_archivos.replace(" ", "_")
 
@@ -941,8 +1102,9 @@ def generar_certificado(datos):
 
         # Página 3 no tiene campos (estática)
 
-        if len(writer.pages) >= 4:
-            writer.update_page_form_field_values(writer.pages[3], datos_pagina4)
+        # Página 4: la fecha de firma NO usa campos de formulario; se dibuja
+        # con overlay (ver generar_overlay_fecha_firma) para que la negrita
+        # y el espaciado se ajusten al mes.
 
         # === YA NO MANEJAMOS RADIO BUTTONS MANUALMENTE ===
         # (Eliminada toda la sección anterior de radio buttons)
@@ -977,6 +1139,9 @@ def generar_certificado(datos):
         # Combinar el PDF con campos y el overlay del QR
         final_writer = PdfWriter()
 
+        # Overlay de la fecha de firma (página 4)
+        overlay_fecha_reader = PdfReader(generar_overlay_fecha_firma(fecha_firma))
+
         with open(qr_overlay_path, "rb") as qr_file, open(temp_path, "rb") as temp_file:
             qr_reader = PdfReader(qr_file)
             temp_reader = PdfReader(temp_file)
@@ -987,9 +1152,12 @@ def generar_certificado(datos):
             page1.merge_page(qr_page)
             final_writer.add_page(page1)
 
-            # Resto de páginas sin cambios
+            # Resto de páginas; la página 4 lleva la fecha de firma
             for i in range(1, len(temp_reader.pages)):
-                final_writer.add_page(temp_reader.pages[i])
+                pagina = temp_reader.pages[i]
+                if i == 3:
+                    pagina.merge_page(overlay_fecha_reader.pages[0])
+                final_writer.add_page(pagina)
 
         ruta_salida = os.path.join("generados", nombre_archivo)
 
@@ -1140,6 +1308,27 @@ def autocompletar_por_placa(placa):
     if not placa_norm:
         return jsonify({"ok": False, "message": "Placa inválida"}), 400
 
+    # 1) Fuente principal: perfil guardado en la base de datos (se actualiza
+    #    cada vez que se genera un certificado; es confiable y rápido).
+    vehicle = VehicleProfile.query.filter_by(plate=placa_norm).first()
+    if vehicle is not None:
+        data = serializar_autocompletado(vehicle)
+        ultimo = data["ultimo_certificado"] or "nuevo"
+        sugerido = data["tipo_certificado"]
+        return jsonify(
+            {
+                "ok": True,
+                "message": (
+                    f"Datos cargados para la placa {placa_norm}. "
+                    f"Último certificado: {ultimo}; sugerido: {sugerido}."
+                ),
+                "source": "db",
+                "data": data,
+            }
+        )
+
+    # 2) Respaldo: placas antiguas que aún no están en la base de datos.
+    #    Se lee el PDF publicado en el FTP (extracción heurística).
     payload, error = buscar_autocompletado_en_ftp(placa_norm)
     if error:
         return jsonify({"ok": False, "message": f"Error consultando FTP: {error}"}), 500
@@ -1152,12 +1341,25 @@ def autocompletar_por_placa(placa):
             }
         )
 
+    # Los datos del PDF son del certificado anterior: sus fechas no valen para
+    # la renovación. La fecha de inspección anterior pasa a "última inspección"
+    # y el tipo sugerido es la siguiente renovación.
+    data = dict(payload["data"])
+    data["fecha_ultima_inspeccion"] = data.get("fecha_inspeccion") or ""
+    data.pop("fecha_inspeccion", None)
+    data.pop("fecha_vencimiento", None)
+    data["ultimo_certificado"] = data.get("tipo_certificado") or "nuevo"
+    data["tipo_certificado"] = siguiente_tipo_certificado(data["ultimo_certificado"])
+
     return jsonify(
         {
             "ok": True,
-            "message": f"Datos cargados desde FTP para la placa {placa_norm}.",
+            "message": (
+                f"Datos cargados desde FTP para la placa {placa_norm}. "
+                f"Revisa los campos: la lectura del PDF puede ser imprecisa."
+            ),
             "source": "ftp",
-            "data": payload["data"],
+            "data": data,
             "index_url": payload["index_url"],
             "viewer_url": payload["viewer_url"],
             "remote_pdf_url": payload["remote_pdf_url"],
@@ -1188,8 +1390,8 @@ def generar():
 
     # Capturar datos del trailer
     es_trailer = request.form.get("es_trailer") == "true"
-    placa_vehiculo = request.form.get("placa", "")
-    placa_trailer = request.form.get("placa_trailer", "")
+    placa_vehiculo = normalizar_placa(request.form.get("placa", ""))
+    placa_trailer = normalizar_placa(request.form.get("placa_trailer", ""))
 
     # Si es trailer, combinar placas
     if es_trailer and placa_trailer:
@@ -1222,7 +1424,7 @@ def generar():
         "placa_archivos": placa_archivos,  # Para nombres de archivos
         "es_trailer": es_trailer,
         # Página 1
-        "placa": request.form.get("placa", ""),
+        "placa": placa_vehiculo,
         "marca": request.form.get("marca", ""),
         "modelo": request.form.get("modelo", ""),
         "color": request.form.get("color", ""),
@@ -1244,6 +1446,34 @@ def generar():
         "clase_vehiculo": request.form.get("clase_vehiculo", "CAMION"),
         "clase_otro_especifique": request.form.get("clase_otro_especifique", ""),
     }
+
+    # Avisar si este certificado (misma placa y tipo) ya fue generado: evita
+    # sobrescribir sin querer una renovación ya publicada.
+    if request.form.get("confirmar_existente") != "1":
+        clave = f"{placa_vehiculo}{'' if tipo_certificado == 'nuevo' else tipo_certificado}"
+        ya_existe = (
+            CertificateRecord.query.filter_by(certificate_key=clave).first()
+            is not None
+            or GenerationAudit.query.filter_by(
+                plate=placa_archivos, certificate_type=tipo_certificado, status="success"
+            ).first()
+            is not None
+        )
+        if ya_existe:
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "requires_confirmation": True,
+                        "message": (
+                            f"Ya existe un certificado «{tipo_certificado}» para la placa "
+                            f"{placa_vehiculo}. Si continúas, se reemplazará el publicado. "
+                            "¿Quieres sobrescribirlo?"
+                        ),
+                    }
+                ),
+                409,
+            )
 
     ruta_pdf, error, publicacion = generar_certificado(datos)
 
@@ -1277,7 +1507,9 @@ def generar():
     db.session.add(audit_ok)
 
     try:
-        guardar_perfil_autocompletado(datos)
+        # Savepoint: si falla el guardado del perfil no se pierde la auditoría
+        with db.session.begin_nested():
+            guardar_perfil_autocompletado(datos)
     except Exception as profile_exc:
         print("WARN: no se pudo guardar perfil para autocompletado:", profile_exc)
 

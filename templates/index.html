@@ -1003,9 +1003,10 @@
                         "direccion_notificacion",
                         "telefono",
                         "correo_electronico",
-                        // Fechas
-                        "fecha_inspeccion",
-                        "fecha_vencimiento",
+                        // Solo la fecha de la inspección anterior: las fechas de
+                        // inspección y vencimiento del certificado nuevo las
+                        // digita el operador (no se copian del anterior).
+                        "fecha_ultima_inspeccion",
                     ];
 
                     const synonyms = {
@@ -1047,23 +1048,30 @@
                             }
                         }
 
-                        if ((field === "fecha_inspeccion" || field === "fecha_vencimiento") && val) {
-                            // Convert possible formats to YYYY-MM-DD for date inputs
-                            // Accepts YYYY-MM-DD or DD/MM/YYYY
-                            let iso = val;
-                            const dmy = val.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-                            if (dmy) {
-                                const dd = dmy[1].padStart(2, '0');
-                                const mm = dmy[2].padStart(2, '0');
-                                const yyyy = dmy[3];
-                                iso = `${yyyy}-${mm}-${dd}`;
-                            }
-                            input.value = iso;
+                        // Nunca borrar lo que el operador ya escribió si el servidor
+                        // no trae valor para este campo.
+                        if (!val) return;
+
+                        if (field === "fecha_ultima_inspeccion") {
+                            // Este campo es de texto y el formato del documento es
+                            // MM/DD/YYYY (ej: 01/20/2025). El servidor envía
+                            // YYYY-MM-DD: se convierte; si ya viene con "/" se deja igual.
+                            const iso = val.match(/^(\d{4})-(\d{2})-(\d{2})/);
+                            input.value = iso ? `${iso[2]}/${iso[3]}/${iso[1]}` : val;
                         } else {
                             // Always set the input (overwrite existing) so the UI reflects the fetched state
                             input.value = val;
                         }
                     });
+
+                    // Trailer
+                    const trailerCheck = document.getElementById("es_trailer");
+                    if (trailerCheck && data.es_trailer && data.placa_trailer) {
+                        trailerCheck.checked = true;
+                        toggleTrailer();
+                        document.getElementById("placa_trailer").value =
+                            data.placa_trailer;
+                    }
 
                     if (data.sistema_refrigeracion) {
                         const radio = document.querySelector(
@@ -1228,7 +1236,9 @@
 
                         lastAutocompletePlate = placa;
                         applyAutocompleteData(payload.data || {});
-                        setResultLinksFromAutocomplete(payload);
+                        if (payload.index_url) {
+                            setResultLinksFromAutocomplete(payload);
+                        }
                         showToast(payload.message, "success");
                     } catch (error) {
                         showToast(error.message, "error");
@@ -1287,6 +1297,36 @@
                     }
 
                     const placaInput = document.getElementById("placa");
+
+                    // Placa siempre en mayúsculas y solo letras/números
+                    function normalizarCampoPlaca(input) {
+                        const limpia = input.value
+                            .toUpperCase()
+                            .replace(/[^A-Z0-9]/g, "");
+                        if (limpia !== input.value) input.value = limpia;
+                    }
+                    placaInput.addEventListener("input", function () {
+                        normalizarCampoPlaca(placaInput);
+                    });
+                    const placaTrailerInput = document.getElementById("placa_trailer");
+                    if (placaTrailerInput) {
+                        placaTrailerInput.addEventListener("input", function () {
+                            normalizarCampoPlaca(placaTrailerInput);
+                        });
+                    }
+
+                    // Aviso (no bloquea) si el formato no es el habitual:
+                    // carro ABC123 o moto ABC12D
+                    placaInput.addEventListener("blur", function () {
+                        const p = placaInput.value;
+                        if (p && !/^[A-Z]{3}\d{3}$|^[A-Z]{3}\d{2}[A-Z]$/.test(p)) {
+                            showToast(
+                                `La placa ${p} no tiene el formato habitual (ABC123 o ABC12D). Verifícala.`,
+                                "error",
+                            );
+                        }
+                    });
+
                     placaInput.addEventListener("blur", function () {
                         if (placaInput.value.trim()) {
                             buscarAutocompletadoPorPlaca({ silentNotFound: true });
@@ -1305,15 +1345,31 @@
                         submitButton.textContent = "⏳ Generando y publicando...";
 
                         try {
-                            const response = await fetch(form.action, {
-                                method: "POST",
-                                body: new FormData(form),
-                                headers: {
-                                    "X-Requested-With": "XMLHttpRequest",
-                                },
-                            });
+                            const enviar = (confirmar) => {
+                                const formData = new FormData(form);
+                                if (confirmar) {
+                                    formData.append("confirmar_existente", "1");
+                                }
+                                return fetch(form.action, {
+                                    method: "POST",
+                                    body: formData,
+                                    headers: {
+                                        "X-Requested-With": "XMLHttpRequest",
+                                    },
+                                });
+                            };
 
-                            const data = await response.json();
+                            let response = await enviar(false);
+                            let data = await response.json();
+
+                            // Ya existe un certificado igual: pedir confirmación
+                            if (response.status === 409 && data.requires_confirmation) {
+                                if (!window.confirm(data.message)) {
+                                    return;
+                                }
+                                response = await enviar(true);
+                                data = await response.json();
+                            }
 
                             if (!response.ok || !data.ok) {
                                 throw new Error(
