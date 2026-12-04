@@ -996,17 +996,17 @@
                         "capacidad",
                         "persona",
                         "nit",
-                        "codigo_verificacion",
+                        // codigo_verificacion y fecha_ultima_inspeccion NO se copian:
+                        // cada certificado lleva un código nuevo y fechas automáticas.
                         "tipo_transporte",
                         "ciudad",
                         "departamento",
                         "direccion_notificacion",
                         "telefono",
                         "correo_electronico",
-                        // Solo la fecha de la inspección anterior: las fechas de
-                        // inspección y vencimiento del certificado nuevo las
-                        // digita el operador (no se copian del anterior).
-                        "fecha_ultima_inspeccion",
+                        // Las fechas no se copian del certificado anterior: se
+                        // calculan solas (inspección = ayer, vencimiento = +1 año,
+                        // última inspección = ~1 año antes).
                     ];
 
                     const synonyms = {
@@ -1224,6 +1224,18 @@
                         const payload = await response.json();
                         console.log('Autocomplete payload:', payload);
 
+                        // Aunque no haya datos, si el servidor sugiere el tipo de
+                        // renovación se marca igual
+                        if (!payload.ok && payload.data && payload.data.tipo_certificado) {
+                            const radioTipo = document.querySelector(
+                                `input[name="tipo_certificado"][value="${payload.data.tipo_certificado}"]`,
+                            );
+                            if (radioTipo) {
+                                radioTipo.checked = true;
+                                updateLinkPreview();
+                            }
+                        }
+
                         if (!response.ok || !payload.ok) {
                             if (!silentNotFound) {
                                 throw new Error(
@@ -1337,6 +1349,82 @@
                             event.preventDefault();
                             buscarAutocompletadoPorPlaca();
                         }
+                    });
+
+                    // ===== Valores automáticos: código de verificación y fechas =====
+                    const codigoInput = document.getElementById("codigo_verificacion");
+                    const inspeccionInput = document.getElementById("fecha_inspeccion");
+                    const vencimientoInput = document.getElementById("fecha_vencimiento");
+                    const ultimaInput = document.getElementById("fecha_ultima_inspeccion");
+
+                    const pad2 = (n) => String(n).padStart(2, "0");
+                    const aIso = (d) =>
+                        `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+                    const desdeIso = (s) => {
+                        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || "");
+                        return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null;
+                    };
+                    // Suma años; el 29 de febrero cae el 28 en años no bisiestos
+                    const sumarAnios = (fecha, n) => {
+                        const r = new Date(fecha.getTime());
+                        r.setFullYear(r.getFullYear() + n);
+                        if (r.getMonth() !== fecha.getMonth()) r.setDate(0);
+                        return r;
+                    };
+
+                    // Código V- + 11 caracteres alfanuméricos (ej: V-WAU2FARF89T)
+                    function generarCodigoVerificacion() {
+                        const letras = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+                        const bytes = new Uint32Array(11);
+                        crypto.getRandomValues(bytes);
+                        return (
+                            "V-" +
+                            Array.from(bytes, (b) => letras[b % letras.length]).join("")
+                        );
+                    }
+
+                    // Última inspección: un año antes de la inspección, 0 a 2 días antes
+                    // (ej: inspección 03/12/2026 -> entre 01/12/2025 y 03/12/2025),
+                    // en el formato del documento MM/DD/YYYY
+                    function ultimaInspeccionAleatoria(fechaInspeccion) {
+                        const d = sumarAnios(fechaInspeccion, -1);
+                        d.setDate(d.getDate() - Math.floor(Math.random() * 3));
+                        return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}/${d.getFullYear()}`;
+                    }
+
+                    let vencimientoManual = false;
+                    let ultimaManual = false;
+
+                    function aplicarFechasAutomaticas() {
+                        const insp = desdeIso(inspeccionInput.value);
+                        if (!insp) return;
+                        if (!vencimientoManual) {
+                            vencimientoInput.value = aIso(sumarAnios(insp, 1));
+                        }
+                        if (!ultimaManual) {
+                            ultimaInput.value = ultimaInspeccionAleatoria(insp);
+                        }
+                    }
+
+                    if (codigoInput && !codigoInput.value) {
+                        codigoInput.value = generarCodigoVerificacion();
+                    }
+                    if (inspeccionInput && !inspeccionInput.value) {
+                        // Fecha de inspección: ayer
+                        const ayer = new Date();
+                        ayer.setDate(ayer.getDate() - 1);
+                        inspeccionInput.value = aIso(ayer);
+                    }
+                    aplicarFechasAutomaticas();
+
+                    // Si el operador cambia la inspección, las fechas derivadas la siguen
+                    // (salvo que haya escrito a mano vencimiento o última inspección)
+                    inspeccionInput.addEventListener("change", aplicarFechasAutomaticas);
+                    vencimientoInput.addEventListener("input", function (e) {
+                        if (e.isTrusted) vencimientoManual = true;
+                    });
+                    ultimaInput.addEventListener("input", function (e) {
+                        if (e.isTrusted) ultimaManual = true;
                     });
 
                     form.addEventListener("submit", async function (event) {

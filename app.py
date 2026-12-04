@@ -1,6 +1,8 @@
 import os
 import random
 import re
+import secrets
+import string
 import tempfile
 from datetime import datetime
 from ftplib import FTP
@@ -100,6 +102,12 @@ def normalizar_placa(placa):
 # Valores de la plantilla de muestra (placa PNY576): si aparecen en un PDF leído
 # del FTP, el PDF es una plantilla sin rellenar y sus datos no sirven.
 MARCADORES_PLANTILLA_MUESTRA = ("312422205", "PNY576")
+
+
+def generar_codigo_verificacion():
+    """Código 'V-' + 11 caracteres alfanuméricos en mayúscula (ej: V-WAU2FARF89T)."""
+    alfabeto = string.ascii_uppercase + string.digits
+    return "V-" + "".join(secrets.choice(alfabeto) for _ in range(11))
 
 
 def _fecha_a_iso(valor):
@@ -722,64 +730,60 @@ def buscar_autocompletado_en_ftp(placa_norm):
         root_files = set(_list_remote_files(ftp, FTP_BASE))
         visor_files = set(_list_remote_files(ftp, FTP_VISOR))
 
-        selected = None
+        # Certificados de esta placa publicados en el FTP, del más reciente
+        # (remo5) al más antiguo (nuevo)
+        candidatos = []
         for suffix in CERTIFICATE_SUFFIXES:
             key = f"{placa_norm}{suffix}"
-            index_file = f"index{key}.html"
-            viewer_file = f"{key}.html"
-            pdf_file = f"{key}.pdf"
+            if f"{key}.pdf" in visor_files:
+                candidatos.append((key, suffix or "nuevo"))
 
-            if index_file in root_files and pdf_file in visor_files:
-                selected = (key, suffix or "nuevo", index_file, viewer_file, pdf_file)
-                break
-
-        if selected is None:
-            for suffix in CERTIFICATE_SUFFIXES:
-                key = f"{placa_norm}{suffix}"
-                pdf_file = f"{key}.pdf"
-                if pdf_file in visor_files:
-                    selected = (
-                        key,
-                        suffix or "nuevo",
-                        f"index{key}.html",
-                        f"{key}.html",
-                        pdf_file,
-                    )
-                    break
-
-        if selected is None:
+        if not candidatos:
             return None, None
 
-        cert_key, cert_type, index_file, viewer_file, pdf_file = selected
-        remote_pdf_path = f"{FTP_VISOR.rstrip('/')}/{pdf_file}"
+        def urls_de(key):
+            return {
+                "index_url": f"{base_publica}/index{key}.html",
+                "viewer_url": f"{base_publica}/{carpeta_visor}/{quote(key + '.html')}",
+                "remote_pdf_url": f"{base_publica}/{carpeta_visor}/{quote(key + '.pdf')}",
+                "certificate_key": key,
+            }
 
-        temp_path = None
-        try:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
-                temp_path = temp_file.name
-                ftp.retrbinary(f"RETR {remote_pdf_path}", temp_file.write)
+        motivos = []
+        for cert_key, cert_type in candidatos:
+            pdf_file = f"{cert_key}.pdf"
+            remote_pdf_path = f"{FTP_VISOR.rstrip('/')}/{pdf_file}"
 
-            parsed = _parse_autocomplete_pdf(temp_path)
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
+                    temp_path = temp_file.name
+                    ftp.retrbinary(f"RETR {remote_pdf_path}", temp_file.write)
+
+                parsed = _parse_autocomplete_pdf(temp_path)
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    os.remove(temp_path)
 
             motivo = _motivo_pdf_no_confiable(parsed, placa_norm)
             if motivo:
+                # Este PDF no sirve: se prueba con el certificado anterior
                 print(f"AUTOCOMPLETAR: se descarta {pdf_file}: {motivo}")
-                return None, None
+                motivos.append(f"{pdf_file}: {motivo}")
+                continue
 
             parsed["placa"] = parsed.get("placa") or placa_norm
             parsed["tipo_certificado"] = cert_type
+            return {"data": parsed, **urls_de(cert_key)}, None
 
-            payload = {
-                "data": parsed,
-                "index_url": f"{base_publica}/{index_file}",
-                "viewer_url": f"{base_publica}/{carpeta_visor}/{quote(viewer_file)}",
-                "remote_pdf_url": f"{base_publica}/{carpeta_visor}/{quote(pdf_file)}",
-                "certificate_key": cert_key,
-            }
-            return payload, None
-        finally:
-            if temp_path and os.path.exists(temp_path):
-                os.remove(temp_path)
+        # Hay certificados publicados pero ninguno legible: se informa cuál fue
+        # el último para poder sugerir la siguiente renovación.
+        ultimo_key, ultimo_tipo = candidatos[0]
+        return {
+            "data": {"placa": placa_norm, "tipo_certificado": ultimo_tipo},
+            "unreadable": "; ".join(motivos),
+            **urls_de(ultimo_key),
+        }, None
     except Exception as exc:
         return None, str(exc)
     finally:
@@ -1341,6 +1345,20 @@ def autocompletar_por_placa(placa):
             }
         )
 
+    if payload.get("unreadable"):
+        ultimo = payload["data"]["tipo_certificado"]
+        return jsonify(
+            {
+                "ok": False,
+                "message": (
+                    f"La placa {placa_norm} tiene publicado un certificado «{ultimo}», pero "
+                    "su PDF no trae datos legibles: llena el formulario a mano."
+                ),
+                # Aun sin datos, se sugiere la siguiente renovación
+                "data": {"tipo_certificado": siguiente_tipo_certificado(ultimo)},
+            }
+        )
+
     # Los datos del PDF son del certificado anterior: sus fechas no valen para
     # la renovación. La fecha de inspección anterior pasa a "última inspección"
     # y el tipo sugerido es la siguiente renovación.
@@ -1431,7 +1449,9 @@ def generar():
         "capacidad": request.form.get("capacidad", ""),
         "persona": request.form.get("persona", ""),
         "nit": request.form.get("nit", ""),
-        "codigo_verificacion": request.form.get("codigo_verificacion", ""),
+        # Si llega vacío, se genera uno nuevo (la página ya lo genera al cargar)
+        "codigo_verificacion": request.form.get("codigo_verificacion", "").strip()
+        or generar_codigo_verificacion(),
         "tipo_transporte": request.form.get("tipo_transporte", ""),
         "fecha_inspeccion": request.form.get("fecha_inspeccion", ""),
         "fecha_vencimiento": request.form.get("fecha_vencimiento", ""),
