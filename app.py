@@ -5,7 +5,6 @@ import secrets
 import string
 import tempfile
 from datetime import datetime
-from ftplib import FTP
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
@@ -29,6 +28,7 @@ from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen import canvas
 
 from auth import auth
+from remoto import abrir_remoto
 from models import CertificateRecord, GenerationAudit, Party, User, VehicleProfile, db
 
 load_dotenv()
@@ -273,7 +273,7 @@ def debug_autocompletar_por_placa(placa):
 
     payload, error = buscar_autocompletado_en_ftp(placa_norm)
     if error:
-        return jsonify({"ok": False, "message": f"Error consultando FTP: {error}"}), 500
+        return jsonify({"ok": False, "message": f"Error consultando el hosting: {error}"}), 500
 
     if payload is None:
         return jsonify({"ok": False, "message": f"No se encontró certificado remoto para la placa {placa_norm}."})
@@ -708,29 +708,23 @@ def _parse_autocomplete_pdf(pdf_path):
     return data
 
 
-def _list_remote_files(ftp, remote_path):
-    current_dir = ftp.pwd()
-    try:
-        ftp.cwd(remote_path)
-        return ftp.nlst()
-    finally:
-        ftp.cwd(current_dir)
-
-
 def buscar_autocompletado_en_ftp(placa_norm):
-    from ftp_config import FTP_BASE, FTP_HOST, FTP_PASS, FTP_USER, FTP_VISOR
-
+    """
+    Busca el certificado más reciente y legible de la placa entre los publicados
+    en el hosting (por HTTPS o, de respaldo, FTP; ver remoto.py).
+    """
     base_publica = "https://itaguigov-com.us.stackstaging.com"
     carpeta_visor = quote("___ Busqueda de certificados electronicos __._files")
 
-    ftp = FTP(FTP_HOST, timeout=45)
-    ftp.login(user=FTP_USER, passwd=FTP_PASS)
+    try:
+        remoto = abrir_remoto()
+    except Exception as exc:
+        return None, str(exc)
 
     try:
-        root_files = set(_list_remote_files(ftp, FTP_BASE))
-        visor_files = set(_list_remote_files(ftp, FTP_VISOR))
+        visor_files = set(remoto.listar("visor"))
 
-        # Certificados de esta placa publicados en el FTP, del más reciente
+        # Certificados de esta placa publicados, del más reciente
         # (remo5) al más antiguo (nuevo)
         candidatos = []
         for suffix in CERTIFICATE_SUFFIXES:
@@ -752,13 +746,12 @@ def buscar_autocompletado_en_ftp(placa_norm):
         motivos = []
         for cert_key, cert_type in candidatos:
             pdf_file = f"{cert_key}.pdf"
-            remote_pdf_path = f"{FTP_VISOR.rstrip('/')}/{pdf_file}"
 
             temp_path = None
             try:
                 with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
                     temp_path = temp_file.name
-                    ftp.retrbinary(f"RETR {remote_pdf_path}", temp_file.write)
+                    temp_file.write(remoto.descargar("visor", pdf_file))
 
                 parsed = _parse_autocomplete_pdf(temp_path)
             finally:
@@ -787,7 +780,7 @@ def buscar_autocompletado_en_ftp(placa_norm):
     except Exception as exc:
         return None, str(exc)
     finally:
-        ftp.quit()
+        remoto.cerrar()
 
 
 def dividir_tipo_transporte(texto, palabras_linea1=3):
@@ -1177,7 +1170,7 @@ def generar_certificado(datos):
         ok, publicacion = publicar_certificado_web(datos, ruta_salida)
 
         if not ok:
-            return None, f"Error FTP: {publicacion}", None
+            return None, f"Error al publicar: {publicacion}", None
 
         return ruta_salida, None, publicacion
 
@@ -1222,49 +1215,28 @@ def publicar_certificado_web(datos, ruta_pdf):
             f.write(html_visor)
 
         # =========================
-        # FTP
+        # Publicación en el hosting (HTTPS; FTP de respaldo)
         # =========================
-        from ftp_config import FTP_BASE, FTP_HOST, FTP_PASS, FTP_USER, FTP_VISOR
+        remoto = abrir_remoto()
+        try:
+            print("Publicando por:", remoto.modo)
 
-        ftp = FTP(FTP_HOST, timeout=30)
-        ftp.login(user=FTP_USER, passwd=FTP_PASS)
+            with open(index_path, "rb") as f:
+                remoto.subir("root", f"index{archivo_certificado}.html", f.read())
 
-        # Subir index
-        with open(index_path, "rb") as f:
-            ftp.storbinary(
-                f"STOR {FTP_BASE}/index{archivo_certificado}.html",
-                f,
-            )
+            with open(visor_path, "rb") as f:
+                remoto.subir("visor", f"{archivo_certificado}.html", f.read())
 
-        # Subir visor
-        with open(visor_path, "rb") as f:
-            ftp.storbinary(
-                f"STOR {FTP_VISOR}/{archivo_certificado}.html",
-                f,
-            )
+            with open(ruta_pdf, "rb") as f:
+                remoto.subir("visor", f"{archivo_certificado}.pdf", f.read())
 
-        # Subir PDF
-        with open(ruta_pdf, "rb") as f:
-            ftp.storbinary(
-                f"STOR {FTP_VISOR}/{archivo_certificado}.pdf",
-                f,
-            )
-
-        # Entrar al directorio donde quedó el PDF
-        ftp.cwd(FTP_VISOR)
-
-        archivos = ftp.nlst()
-
-        print("\nARCHIVOS EN FTP:")
-        for archivo in archivos:
-            print(" -", archivo)
-
-        if f"{archivo_certificado}.pdf" in archivos:
-            print("✅ El PDF existe en el FTP")
-        else:
-            print("❌ El PDF NO existe en el FTP")
-
-        ftp.quit()
+            # Comprobar que el PDF quedó publicado
+            if f"{archivo_certificado}.pdf" not in remoto.listar("visor"):
+                raise RuntimeError(
+                    f"El PDF {archivo_certificado}.pdf no aparece en el hosting tras subirlo"
+                )
+        finally:
+            remoto.cerrar()
 
         base_publica = "https://itaguigov-com.us.stackstaging.com"
         carpeta_visor = quote("___ Busqueda de certificados electronicos __._files")
@@ -1335,7 +1307,7 @@ def autocompletar_por_placa(placa):
     #    Se lee el PDF publicado en el FTP (extracción heurística).
     payload, error = buscar_autocompletado_en_ftp(placa_norm)
     if error:
-        return jsonify({"ok": False, "message": f"Error consultando FTP: {error}"}), 500
+        return jsonify({"ok": False, "message": f"Error consultando el hosting: {error}"}), 500
 
     if payload is None:
         return jsonify(
@@ -1373,7 +1345,7 @@ def autocompletar_por_placa(placa):
         {
             "ok": True,
             "message": (
-                f"Datos cargados desde FTP para la placa {placa_norm}. "
+                f"Datos cargados desde los certificados publicados para la placa {placa_norm}. "
                 f"Revisa los campos: la lectura del PDF puede ser imprecisa."
             ),
             "source": "ftp",
