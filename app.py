@@ -142,7 +142,7 @@ def _motivo_pdf_no_confiable(parsed, placa_norm):
     return None
 
 
-def guardar_perfil_autocompletado(datos):
+def guardar_perfil_autocompletado(datos, registrar_certificado=True):
     placa = normalizar_placa(datos.get("placa", ""))
     if not placa:
         return
@@ -212,9 +212,12 @@ def guardar_perfil_autocompletado(datos):
     else:
         vehicle.trailer_plate = None
 
+    db.session.flush()
+    if not registrar_certificado:
+        return
+
     # Registrar esta inspección: así la próxima renovación puede autorrellenar
     # "fecha de la última inspección" con la fecha real de esta.
-    db.session.flush()
     tipo = (datos.get("tipo_certificado", "") or "").strip() or "nuevo"
     clave = f"{placa}{'' if tipo == 'nuevo' else tipo}"
     registro = CertificateRecord.query.filter_by(certificate_key=clave).first()
@@ -228,6 +231,77 @@ def guardar_perfil_autocompletado(datos):
     registro.inspection_date = (datos.get("fecha_inspeccion", "") or "").strip() or None
     registro.expiration_date = (datos.get("fecha_vencimiento", "") or "").strip() or None
     registro.source_status = "generated"
+
+
+def _datos_desde_pdf(data):
+    """Convierte los marcadores 'X' del PDF a los valores que usa el formulario."""
+    d = dict(data)
+    for marca, valor in (
+        ("clase_camioneta_check", "CAMIONETA"),
+        ("clase_camion_check", "CAMION"),
+        ("clase_moto_check", "MOTO"),
+        ("clase_otro_check", "OTRO"),
+    ):
+        if d.get(marca) == "X":
+            d["clase_vehiculo"] = valor
+    if d.get("sistema_refrigeracion_si_check") == "X":
+        d["sistema_refrigeracion"] = "SI"
+    elif d.get("sistema_refrigeracion_no_check") == "X":
+        d["sistema_refrigeracion"] = "NO"
+    return d
+
+
+# Campos del formulario que el perfil guardado debe tener para autorrellenar bien
+CAMPOS_PERFIL = (
+    "marca",
+    "modelo",
+    "color",
+    "capacidad",
+    "tipo_transporte",
+    "clase_vehiculo",
+    "sistema_refrigeracion",
+    "persona",
+    "nit",
+    "telefono",
+    "correo_electronico",
+    "direccion_notificacion",
+    "ciudad",
+    "departamento",
+)
+
+
+def completar_perfil_desde_pdf(vehicle):
+    """
+    Devuelve los datos del perfil. Si le faltan campos (perfiles creados antes de
+    corregir el guardado), los completa con el último certificado publicado del
+    vehículo y los guarda, para no volver a consultar el hosting.
+    """
+    actual = serializar_autocompletado(vehicle)
+    faltan = [c for c in CAMPOS_PERFIL if not actual.get(c)]
+    if not faltan:
+        return actual
+
+    try:
+        payload, error = buscar_autocompletado_en_ftp(vehicle.plate)
+        if error or not payload or payload.get("unreadable"):
+            return actual
+
+        pdf = _datos_desde_pdf(payload["data"])
+        nuevos = {c: pdf[c] for c in faltan if pdf.get(c)}
+        if not nuevos:
+            return actual
+
+        datos = {"placa": vehicle.plate, **nuevos}
+        if vehicle.owner is not None:  # se conserva el propietario ya registrado
+            datos.setdefault("persona", vehicle.owner.name or "")
+            datos.setdefault("nit", vehicle.owner.document_number or "")
+        guardar_perfil_autocompletado(datos, registrar_certificado=False)
+        db.session.commit()
+        return serializar_autocompletado(vehicle)
+    except Exception as exc:  # nunca debe romper la búsqueda
+        db.session.rollback()
+        print(f"AUTOCOMPLETAR: no se pudo completar {vehicle.plate} desde el PDF: {exc}")
+        return actual
 
 
 def ultimo_tipo_certificado_de(vehicle):
@@ -336,6 +410,28 @@ def _extract_form_fields(reader):
         if field_value is None:
             continue
         fields[str(field_name)] = _normalize_text(str(field_value))
+
+    # Los PDF que publica la app conservan los campos como anotaciones (widgets)
+    # pero sin el formulario global (/AcroForm), por lo que get_fields() sale
+    # vacío aunque los valores estén ahí. Se leen directamente de las anotaciones.
+    for page in reader.pages:
+        for annot in page.get("/Annots") or []:
+            try:
+                annot = annot.get_object()
+                parent = annot.get("/Parent")
+                parent = parent.get_object() if parent else None
+                name = annot.get("/T") or (parent.get("/T") if parent else None)
+                value = annot.get("/V")
+                if value is None and parent:
+                    value = parent.get("/V")
+            except Exception:
+                continue
+            if not name or value is None:
+                continue
+            value = _normalize_text(str(value))
+            if not value or value == "/Off":
+                continue
+            fields.setdefault(str(name), value)
     return fields
 
 
@@ -533,7 +629,15 @@ def _parse_autocomplete_pdf(pdf_path):
         "persona": _form_field_value(form_fields, ["persona"]),
         "nit": _form_field_value(form_fields, ["nit"]),
         "codigo_verificacion": _form_field_value(form_fields, ["codigo_verificacion"]),
-        "tipo_transporte": _form_field_value(form_fields, ["tipodetransporte"]),
+        # Página 2 trae el texto completo; la 1 lo trae partido en dos líneas
+        "tipo_transporte": _form_field_value(
+            form_fields, ["tipodealimento", "tipodetransporte"]
+        )
+        or _normalize_text(
+            _form_field_value(form_fields, ["tipodetransporte_1"])
+            + " "
+            + _form_field_value(form_fields, ["tipodetransporte_2"])
+        ),
         "fecha_vencimiento": _form_field_value(form_fields, ["fecha_vencimiento"]),
         "fecha_acta": _form_field_value(form_fields, ["fecha_acta"]),
         "numero_inspeccion": _form_field_value(form_fields, ["numero_inspeccion"]),
@@ -555,6 +659,11 @@ def _parse_autocomplete_pdf(pdf_path):
             ["sistema_refrigeracion_no_check", "sistema_refrigeración_no_check"],
         ),
     }
+
+    # Valores leídos exactamente de los campos del PDF: no se "limpian" después
+    # (la limpieza es solo para texto adivinado y dañaría nombres reales, p. ej.
+    # cortaría "BENITEZ" por contener "NIT").
+    valores_exactos = {k for k, v in data.items() if v}
 
     # Fallback regex estricto: prioriza la página 2 para evitar texto legal de la página 1.
     if not data["persona"]:
@@ -685,6 +794,8 @@ def _parse_autocomplete_pdf(pdf_path):
 
     # Limpieza final y guardrails: no aceptar valores contaminados por etiquetas.
     for key in list(data.keys()):
+        if key in valores_exactos:
+            continue
         cleaned = _clean_extracted_value(key, data.get(key, ""))
 
         # Si el valor contiene muchas etiquetas, se descarta para no llenar basura.
@@ -1288,7 +1399,7 @@ def autocompletar_por_placa(placa):
     #    cada vez que se genera un certificado; es confiable y rápido).
     vehicle = VehicleProfile.query.filter_by(plate=placa_norm).first()
     if vehicle is not None:
-        data = serializar_autocompletado(vehicle)
+        data = completar_perfil_desde_pdf(vehicle)
         ultimo = data["ultimo_certificado"] or "nuevo"
         sugerido = data["tipo_certificado"]
         return jsonify(
@@ -1334,7 +1445,7 @@ def autocompletar_por_placa(placa):
     # Los datos del PDF son del certificado anterior: sus fechas no valen para
     # la renovación. La fecha de inspección anterior pasa a "última inspección"
     # y el tipo sugerido es la siguiente renovación.
-    data = dict(payload["data"])
+    data = _datos_desde_pdf(payload["data"])
     data["fecha_ultima_inspeccion"] = data.get("fecha_inspeccion") or ""
     data.pop("fecha_inspeccion", None)
     data.pop("fecha_vencimiento", None)
